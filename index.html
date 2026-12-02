@@ -3,6 +3,8 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="referrer" content="no-referrer">
+    <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-inline' https://cdn.tailwindcss.com https://cdn.jsdelivr.net; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com https://cdnjs.cloudflare.com; font-src https://fonts.gstatic.com https://cdnjs.cloudflare.com; img-src 'self' data:; connect-src 'self' https://ykettwxsdnhlgvhqxrta.supabase.co; object-src 'none'; base-uri 'self'; form-action 'self'">
     <title>SportAnalytics | Plataforma de Análisis Estadístico Deportivo</title>
 
     <!-- Favicon generado desde la imagen de identidad -->
@@ -389,13 +391,13 @@
             </div>
             <form onsubmit="autenticarAdmin(event)" class="space-y-4">
                 <div>
-                    <label class="block text-xs font-semibold text-zinc-300 mb-1">Usuario</label>
-                    <input type="text" id="loginUser" required placeholder="Usuario admin" 
+                    <label class="block text-xs font-semibold text-zinc-300 mb-1">Correo del administrador</label>
+                    <input type="email" id="loginUser" required autocomplete="username" maxlength="120" placeholder="correo@ejemplo.com" 
                         class="w-full bg-zinc-950 text-white text-xs sm:text-sm rounded-xl p-3 border border-zinc-800 focus:outline-none focus:border-brand-purple">
                 </div>
                 <div>
                     <label class="block text-xs font-semibold text-zinc-300 mb-1">Contraseña</label>
-                    <input type="password" id="loginPass" required placeholder="••••••••" 
+                    <input type="password" id="loginPass" required autocomplete="current-password" maxlength="128" placeholder="••••••••" 
                         class="w-full bg-zinc-950 text-white text-xs sm:text-sm rounded-xl p-3 border border-zinc-800 focus:outline-none focus:border-brand-purple">
                 </div>
                 <div id="loginError" class="text-brand-darkred text-xs hidden text-center font-semibold bg-red-950/40 py-2 rounded-lg border border-red-900/50">
@@ -410,10 +412,14 @@
 
     <!-- JAVASCRIPT LÓGICA Y ESTADO -->
     <script type="module">
-        // CREDENCIALES DE ADMINISTRADOR
-        const ADMIN_USER = "admin";
-        const ADMIN_PASS = "sport123";
+        // SEGURIDAD: sin credenciales en el código. El login usa Supabase Auth y los
+        // permisos reales los aplican las políticas RLS de la base de datos.
         let esAdmin = false;
+        let enviando = false; // bloquea doble envío (race condition)
+
+        // Escapa texto antes de usarlo en innerHTML (previene XSS)
+        const esc = (v) => String(v ?? '').replace(/[&<>"'`]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;', '`': '&#96;' }[c]));
+        const num = (v) => Number.isFinite(Number(v)) ? Number(v) : 0;
 
         // DATOS DESDE SUPABASE (tabla "analisis")
         // js/supabase.js se carga solo cuando se necesita; si falla, el resto de la página sigue funcionando
@@ -492,20 +498,31 @@
 
         async function guardarAgenda(e) {
             e.preventDefault();
-            if (!esAdmin) return;
+            if (!esAdmin || enviando) return;
+            const fila = {
+                deporte: document.getElementById('agendaDeporte').value,
+                partido: document.getElementById('agendaPartido').value.trim(),
+                fecha: document.getElementById('agendaFecha').value.trim(),
+                cuota: document.getElementById('agendaCuota').value.trim()
+            };
+            if (!['NBA', 'Fútbol'].includes(fila.deporte) || !fila.partido || fila.partido.length > 120 || fila.fecha.length > 60 ||
+                (fila.cuota && !/^\d{1,3}(\.\d{1,2})?$/.test(fila.cuota))) {
+                mostrarToast('Revisa los datos de la agenda'); return;
+            }
+            enviando = true;
+            const btn = e.submitter;
+            if (btn) btn.disabled = true;
             try {
-                await dbCrear('agenda', {
-                    deporte: document.getElementById('agendaDeporte').value,
-                    partido: document.getElementById('agendaPartido').value,
-                    fecha: document.getElementById('agendaFecha').value,
-                    cuota: document.getElementById('agendaCuota').value
-                });
+                await dbCrear('agenda', fila);
                 document.getElementById('agendaForm').reset();
                 await cargarAgenda();
                 mostrarToast("Partido agregado a la agenda");
             } catch (err) {
                 console.error(err);
-                mostrarToast("Error al publicar en la agenda");
+                mostrarToast(err?.code === '23505' ? 'Ese partido ya está en la agenda' : 'Error al publicar en la agenda');
+            } finally {
+                enviando = false;
+                if (btn) btn.disabled = false;
             }
         }
         async function eliminarAgenda(id) {
@@ -532,9 +549,9 @@
         }
 
         // CONTROL DEL ESTADO DE ADMINISTRADOR
-        function verificarSesionAdmin() {
-            const sesion = sessionStorage.getItem('sportanalytics_admin');
-            esAdmin = (sesion === 'true');
+        async function verificarSesionAdmin() {
+            try { esAdmin = await (await obtenerApi()).esAdministrador(); }
+            catch (err) { esAdmin = false; }
             actualizarInterfazAdmin();
         }
 
@@ -573,24 +590,26 @@
             document.getElementById('modalLogin').classList.add('hidden');
         }
 
-        function autenticarAdmin(e) {
+        async function autenticarAdmin(e) {
             e.preventDefault();
-            const user = document.getElementById('loginUser').value;
-            const pass = document.getElementById('loginPass').value;
-
-            if (user === ADMIN_USER && pass === ADMIN_PASS) {
-                sessionStorage.setItem('sportanalytics_admin', 'true');
-                esAdmin = true;
+            if (enviando) return;
+            enviando = true;
+            try {
+                const api = await obtenerApi();
+                await api.iniciarSesion(document.getElementById('loginUser').value.trim(), document.getElementById('loginPass').value);
+                esAdmin = await api.esAdministrador();
+                if (!esAdmin) { await api.cerrarSesion(); throw new Error('sin permisos'); }
+                document.getElementById('loginPass').value = '';
                 cerrarModalLogin();
                 actualizarInterfazAdmin();
                 mostrarToast("Sesión de administrador iniciada");
-            } else {
+            } catch (err) {
                 document.getElementById('loginError').classList.remove('hidden');
-            }
+            } finally { enviando = false; }
         }
 
-        function cerrarSesionAdmin() {
-            sessionStorage.removeItem('sportanalytics_admin');
+        async function cerrarSesionAdmin() {
+            try { await (await obtenerApi()).cerrarSesion(); } catch (err) {}
             esAdmin = false;
             actualizarInterfazAdmin();
             mostrarToast("Sesión finalizada");
@@ -635,14 +654,14 @@
                 cardAgenda.className = "bg-zinc-900 border border-zinc-800 p-4 rounded-xl flex items-center justify-between gap-3 hover:border-zinc-700 transition-colors";
                 cardAgenda.innerHTML = `
                     <div>
-                        <span class="text-[10px] font-extrabold uppercase px-2 py-0.5 rounded ${item.deporte === 'NBA' ? 'bg-amber-500/20 text-brand-orange' : 'bg-blue-500/20 text-blue-400'}">${item.deporte}</span>
-                        <h5 class="text-xs font-bold text-white mt-1 leading-snug">${item.partido}</h5>
-                        <span class="text-[11px] text-zinc-400">${item.fecha || ''}</span>
+                        <span class="text-[10px] font-extrabold uppercase px-2 py-0.5 rounded ${item.deporte === 'NBA' ? 'bg-amber-500/20 text-brand-orange' : 'bg-blue-500/20 text-blue-400'}">${esc(item.deporte)}</span>
+                        <h5 class="text-xs font-bold text-white mt-1 leading-snug">${esc(item.partido)}</h5>
+                        <span class="text-[11px] text-zinc-400">${esc(item.fecha)}</span>
                     </div>
                     <div class="text-right">
-                        <span class="block text-xs font-black text-brand-neon">${item.cuota || '-'}</span>
+                        <span class="block text-xs font-black text-brand-neon">${esc(item.cuota || '-')}</span>
                         <span class="text-[10px] text-zinc-500 font-semibold">Cuota</span>
-                        ${esAdmin ? `<button onclick="eliminarAgenda(${item.id})" class="mt-1 text-[10px] font-bold text-red-400 hover:text-red-300"><i class="fa-solid fa-trash"></i> Eliminar</button>` : ''}
+                        ${esAdmin ? `<button onclick="eliminarAgenda(${num(item.id)})" class="mt-1 text-[10px] font-bold text-red-400 hover:text-red-300"><i class="fa-solid fa-trash"></i> Eliminar</button>` : ''}
                     </div>
                 `;
                 agendaGrid.appendChild(cardAgenda);
@@ -671,27 +690,27 @@
                     <!-- Header Tarjeta -->
                     <div class="flex items-center justify-between gap-2 mb-3">
                         <span class="px-2.5 py-1 rounded-md text-[11px] font-extrabold border ${badgeEstilo}">
-                            ${item.deporte} • ${item.liga}
+                            ${esc(item.deporte)} • ${esc(item.liga)}
                         </span>
                         <span class="text-[11px] text-zinc-400 font-medium">
-                            <i class="fa-regular fa-clock mr-1 text-zinc-500"></i>${item.fecha}
+                            <i class="fa-regular fa-clock mr-1 text-zinc-500"></i>${esc(item.fecha)}
                         </span>
                     </div>
 
                     <!-- Encuentro -->
-                    <h4 class="text-base sm:text-lg font-black text-white mb-3 tracking-tight">${item.partido}</h4>
+                    <h4 class="text-base sm:text-lg font-black text-white mb-3 tracking-tight">${esc(item.partido)}</h4>
 
                     <!-- Pronóstico Principal -->
                     <div class="bg-zinc-950 border border-zinc-800 rounded-xl p-3 mb-4">
                         <div class="text-[10px] uppercase tracking-wider font-bold text-zinc-400 mb-0.5">Pronóstico Sugerido</div>
-                        <div class="text-xs sm:text-sm font-extrabold text-brand-neon">${item.conclusion}</div>
+                        <div class="text-xs sm:text-sm font-extrabold text-brand-neon">${esc(item.conclusion)}</div>
                     </div>
 
                     <!-- Métricas Cuota y Confianza -->
                     <div class="grid grid-cols-2 gap-3 mb-4 text-xs">
                         <div class="bg-zinc-950 p-2.5 rounded-xl border border-zinc-800">
                             <span class="text-zinc-500 block text-[10px] font-medium uppercase">Cuota Recomendada:</span>
-                            <span class="font-black text-white text-sm sm:text-base">${item.cuota}</span>
+                            <span class="font-black text-white text-sm sm:text-base">${esc(item.cuota)}</span>
                         </div>
                         <div class="bg-zinc-950 p-2.5 rounded-xl border border-zinc-800">
                             <span class="text-zinc-500 block text-[10px] font-medium uppercase">Nivel de Confianza:</span>
@@ -700,25 +719,25 @@
                     </div>
 
                     <!-- Acordeón Desplegable -->
-                    <div id="body-${item.id}" class="accordion-body text-xs text-zinc-300 space-y-3 pt-3 border-t border-zinc-800/80 mb-4">
+                    <div id="body-${num(item.id)}" class="accordion-body text-xs text-zinc-300 space-y-3 pt-3 border-t border-zinc-800/80 mb-4">
                         <div>
                             <strong class="text-white block mb-1 font-semibold">Análisis Detallado:</strong>
-                            <p class="text-zinc-400 leading-relaxed">${item.desarrollo}</p>
+                            <p class="text-zinc-400 leading-relaxed">${esc(item.desarrollo)}</p>
                         </div>
                         <div class="bg-emerald-950/20 border border-emerald-900/40 p-2.5 rounded-lg">
                             <strong class="text-brand-neon block mb-0.5 font-semibold">Factores a Favor:</strong>
-                            <p class="text-zinc-300">${item.factores || 'Rendimiento estadístico positivo registrado.'}</p>
+                            <p class="text-zinc-300">${esc(item.factores || 'Rendimiento estadístico positivo registrado.')}</p>
                         </div>
                         <div class="bg-red-950/20 border border-brand-darkred/40 p-2.5 rounded-lg">
                             <strong class="text-red-400 block mb-0.5 font-semibold">Factor de Riesgo:</strong>
-                            <p class="text-zinc-300">${item.riesgo || 'Riesgo estándar de evento deportivo.'}</p>
+                            <p class="text-zinc-300">${esc(item.riesgo || 'Riesgo estándar de evento deportivo.')}</p>
                         </div>
                     </div>
                 </div>
 
                 <!-- Botones y Acciones -->
                 <div class="space-y-2 pt-2">
-                    <button onclick="toggleAccordion(${item.id})" class="w-full text-center text-xs font-bold text-zinc-400 hover:text-white py-2 bg-zinc-800/60 hover:bg-zinc-800 rounded-xl transition-all border border-zinc-700/50 flex items-center justify-center gap-2">
+                    <button onclick="toggleAccordion(${num(item.id)})" class="w-full text-center text-xs font-bold text-zinc-400 hover:text-white py-2 bg-zinc-800/60 hover:bg-zinc-800 rounded-xl transition-all border border-zinc-700/50 flex items-center justify-center gap-2">
                         <span>Ver Análisis Completo</span>
                         <i class="fa-solid fa-chevron-down text-[10px]"></i>
                     </button>
@@ -726,10 +745,10 @@
                     <!-- Botones exclusivos del Administrador -->
                     ${esAdmin ? `
                         <div class="flex items-center gap-2 pt-2 border-t border-zinc-800">
-                            <button onclick="prepararEditar(${item.id})" class="flex-1 bg-brand-blue hover:bg-blue-700 text-white font-bold text-xs py-1.5 rounded-lg transition-colors flex items-center justify-center gap-1">
+                            <button onclick="prepararEditar(${num(item.id)})" class="flex-1 bg-brand-blue hover:bg-blue-700 text-white font-bold text-xs py-1.5 rounded-lg transition-colors flex items-center justify-center gap-1">
                                 <i class="fa-solid fa-pen"></i> Editar
                             </button>
-                            <button onclick="eliminarAnalisis(${item.id})" class="flex-1 bg-brand-darkred hover:bg-red-800 text-white font-bold text-xs py-1.5 rounded-lg transition-colors flex items-center justify-center gap-1">
+                            <button onclick="eliminarAnalisis(${num(item.id)})" class="flex-1 bg-brand-darkred hover:bg-red-800 text-white font-bold text-xs py-1.5 rounded-lg transition-colors flex items-center justify-center gap-1">
                                 <i class="fa-solid fa-trash"></i> Eliminar
                             </button>
                         </div>
@@ -740,12 +759,23 @@
         }
 
         // ACCIONES DEL PANEL ADMINISTRADOR
+        function validarAnalisis(a) {
+            if (!['NBA', 'Fútbol'].includes(a.deporte)) return 'Deporte no válido';
+            const max = { liga: 120, partido: 120, fecha: 60, conclusion: 160, cuota: 10, desarrollo: 4000, factores: 500, riesgo: 500 };
+            for (const [campo, limite] of Object.entries(max)) {
+                const v = (a[campo] || '').trim();
+                if (!v) return 'Completa todos los campos';
+                if (v.length > limite) return `El campo "${campo}" supera ${limite} caracteres`;
+            }
+            if (!/^\d{1,3}(\.\d{1,2})?$/.test(a.cuota.trim())) return 'La cuota debe ser un número (ej. 1.85)';
+            if (!Number.isInteger(a.confianza) || a.confianza < 1 || a.confianza > 5) return 'Confianza inválida';
+            return null;
+        }
+
         async function guardarAnalisisAdmin(e) {
             e.preventDefault();
-            if (!esAdmin) return;
-
+            if (!esAdmin || enviando) return;
             const editId = parseInt(document.getElementById('editIndex').value);
-
             const item = {
                 deporte: document.getElementById('formDeporte').value,
                 liga: document.getElementById('formLiga').value,
@@ -758,22 +788,28 @@
                 factores: document.getElementById('formFactores').value,
                 riesgo: document.getElementById('formRiesgo').value
             };
-
+            const problema = validarAnalisis(item);
+            if (problema) { mostrarToast(problema); return; }
+            enviando = true;
+            const btn = e.submitter;
+            if (btn) btn.disabled = true;
             try {
+                const api = await obtenerApi();
                 if (editId >= 0) {
-                    const api = await obtenerApi();
                     await api.actualizarAnalisis(editId, analisisAFila(item));   // UPDATE
                     mostrarToast("Análisis actualizado correctamente");
                 } else {
-                    const api = await obtenerApi();
                     await api.crearAnalisis(analisisAFila(item));                // CREATE
                     mostrarToast("Nuevo análisis publicado correctamente");
                 }
                 resetearFormularioAdmin();
-                await cargarAnalisis();                                      // READ
+                await cargarAnalisis();                                          // READ
             } catch (err) {
-                console.error('Error al guardar en Supabase:', err);
-                mostrarToast("Error al guardar en Supabase");
+                console.error('Error al guardar:', err);
+                mostrarToast(err?.code === '23505' ? 'Ese análisis ya existe' : 'No se pudo guardar (¿sesión expirada?)');
+            } finally {
+                enviando = false;
+                if (btn) btn.disabled = false;
             }
         }
 

@@ -34,3 +34,22 @@ export async function borrarAnalisis(id) {
   const { error } = await supabase.from("analisis").delete().eq("id", id);
   if (error) throw error;
 }
+
+// ---------- AUTENTICACIÓN (Supabase Auth) ----------
+export async function iniciarSesion(email, password) {
+  const { data, error } = await supabase.auth.signInWithPassword({ email, password });
+  if (error) throw error;
+  return data;
+}
+
+export async function cerrarSesion() {
+  await supabase.auth.signOut();
+}
+
+// getUser() valida el JWT contra el servidor de Supabase (no confía en lo guardado en el navegador)
+export async function esAdministrador() {
+  const { data: { user } } = await supabase.auth.getUser();
+  if (!user) return false;
+  const { data, error } = await supabase.from("admins").select("user_id").eq("user_id", user.id).maybeSingle();
+  return !error && !!data;
+}
